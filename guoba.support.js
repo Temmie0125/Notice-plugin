@@ -133,6 +133,65 @@ export function supportGuoba() {
           label: '启用详细日志',
           bottomHelpMessage: '是否启用详细的推送日志，用于调试和问题排查',
           component: 'Switch'
+        },
+        {
+          label: '群公告配置',
+          component: 'SOFT_GROUP_BEGIN'
+        },
+        {
+          field: 'groupAnnouncement.enabled',
+          label: '启用群公告模式',
+          bottomHelpMessage: '启用后，在Bot具有管理员或群主权限的群中将优先使用群公告API推送（支持图片）。无权限时可降级为普通消息。',
+          component: 'Switch'
+        },
+        {
+          field: 'groupAnnouncement.fallbackToNormal',
+          label: '无权限时降级为普通消息',
+          bottomHelpMessage: '当Bot在群中没有管理员/群主权限时，是否自动降级为普通文本消息推送。关闭则跳过该群。',
+          component: 'Switch'
+        },
+        {
+          field: 'groupAnnouncement.contentLimit',
+          label: '内容长度限制',
+          bottomHelpMessage: '群公告API最大支持字符数（OneBot v11标准：600，超出将拒绝发布）',
+          component: 'InputNumber',
+          required: true,
+          componentProps: {
+            min: 100,
+            max: 5000,
+            step: 50,
+            placeholder: '600'
+          }
+        },
+        {
+          field: 'groupAnnouncement.confirmRequired',
+          label: '群公告需确认',
+          bottomHelpMessage: '群成员阅读公告时需要点击确认收到（仅影响群公告模式）',
+          component: 'Switch'
+        },
+        {
+          field: 'groupAnnouncement.pinned',
+          label: '置顶群公告',
+          bottomHelpMessage: '发布后自动置顶该公告（仅影响群公告模式）',
+          component: 'Switch'
+        },
+        {
+          field: 'groupAnnouncement.isShowEditCard',
+          label: '引导修改群昵称',
+          bottomHelpMessage: '发送公告时引导成员修改群昵称（仅影响群公告模式）',
+          component: 'Switch'
+        },
+        {
+          field: 'groupAnnouncement.sendNewMember',
+          label: '对新成员发送',
+          bottomHelpMessage: '新成员入群时自动发送该公告（仅影响群公告模式）',
+          component: 'Switch'
+        },
+        {
+          field: 'groupAnnouncement.tipWindow',
+          label: '弹窗提示',
+          bottomHelpMessage: '以弹窗形式提示群成员查看公告（仅影响群公告模式）',
+          component: 'Switch'
         }
       ],
       async getConfigData() {
@@ -154,6 +213,16 @@ export function supportGuoba() {
               maxConcurrentAccounts: 5,
               progressReportInterval: 10,
               enableDetailedLogs: true
+            },
+            groupAnnouncement: {
+              enabled: false,
+              fallbackToNormal: true,
+              contentLimit: 600,
+              confirmRequired: true,
+              isShowEditCard: false,
+              pinned: false,
+              sendNewMember: false,
+              tipWindow: false
             }
           }
         }

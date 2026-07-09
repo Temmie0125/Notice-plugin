@@ -1,6 +1,8 @@
 import data from '../storage/redisStore.js'
 import { getAllBots, getAllPushableGroups, getAccountConfig, getPushStats } from './accountService.js'
 import { info, warn, error } from '../utils/logger.js'
+import { getConfig } from '../../config/config.js'
+import { checkGroupPermission, sendGroupAnnouncement, validateContentLength } from './announcementService.js'
 
 // 生成随机延迟（10-20秒）
 function randomDelay() {
@@ -10,68 +12,94 @@ function randomDelay() {
   return Math.floor(delaySeconds * 1000) // 转换为毫秒
 }
 
-// 创建安全的发送函数，使用预加载的 bots 映射
+// 核心发送普通消息函数，处理返回值和异常
+async function rawSendMsg(bot, groupId, uin, msg) {
+  if (!bot) return { success: false, error: '未找到账号的 Bot 实例' }
+  const group = bot.pickGroup(groupId)
+  if (!group) return { success: false, error: '账号无法找到群，可能已退群' }
+
+  try {
+    const result = await group.sendMsg(msg)
+    if (!result) return { success: false, error: '发送消息返回值为空' }
+    if (result.error || (Array.isArray(result.error) && result.error.length > 0)) {
+      const errorMsg = Array.isArray(result.error) ? result.error[0] : result.error
+      return { success: false, error: errorMsg?.message || errorMsg?.code || errorMsg || '未知错误', code: errorMsg?.code }
+    }
+    if (result.code && result.code !== 0) {
+      return { success: false, error: result.message || `错误代码: ${result.code}`, code: result.code }
+    }
+    return { success: true }
+  } catch (err) {
+    return { success: false, error: err.message || err.toString(), code: err.code || err.retcode }
+  }
+}
+
+// 创建安全的发送函数，使用预加载的 bots 映射（普通消息模式）
 function createSafeSend(botsMap) {
   return async function safeSend(groupId, uin, msg) {
-    try {
-      const bot = botsMap.get(String(uin))
-      
-      if (!bot) {
-        await warn('未找到账号的 Bot 实例', { uin })
-        return false
-      }
-      
-      const group = bot.pickGroup(groupId)
-      if (!group) {
-        await warn('账号无法找到群，可能已退群', { uin, groupId })
-        return false
-      }
-      
-      const result = await group.sendMsg(msg)
-      
-      // 检查返回值：如果为 undefined、null 或包含错误信息，视为失败
-      if (!result) {
-        await error('账号向群发送消息失败：返回值为空', { uin, groupId, result })
-        return false
-      }
-      
-      // 检查是否包含错误信息（某些适配器可能返回包含 error 的对象）
-      if (result.error || (Array.isArray(result.error) && result.error.length > 0)) {
-        const errorMsg = Array.isArray(result.error) ? result.error[0] : result.error
-        await error('账号向群发送消息失败', { 
-          uin, 
-          groupId, 
-          error: errorMsg?.message || errorMsg?.code || errorMsg || '未知错误',
-          errorCode: errorMsg?.code
-        })
-        return false
-      }
-      
-      // 检查是否包含 ApiRejection 错误（错误代码 120 表示禁言等）
-      if (result.code && result.code !== 0) {
-        await error('账号向群发送消息失败', { 
-          uin, 
-          groupId, 
-          error: result.message || `错误代码: ${result.code}`,
-          errorCode: result.code
-        })
-        return false
-      }
-      
-      return true
-    } catch (err) {
-      // 检查是否是 ApiRejection 错误
-      const errorCode = err.code || err.retcode
-      const errorMessage = err.message || err.msg || err.toString()
-      
-      await error('账号向群发送消息失败', { 
-        uin, 
-        groupId, 
-        error: errorMessage,
-        errorCode: errorCode
-      })
+    const bot = botsMap.get(String(uin))
+    const result = await rawSendMsg(bot, groupId, uin, msg)
+    if (!result.success) {
+      await error('账号向群发送消息失败', { uin, groupId, error: result.error, errorCode: result.code })
       return false
     }
+    return true
+  }
+}
+
+// 创建智能发送函数，支持群公告优先 + 降级（群公告模式）
+function createSmartSend(botsMap, groupAnnConfig) {
+  const fallbackToNormal = groupAnnConfig.fallbackToNormal !== false
+  const contentLimit = groupAnnConfig.contentLimit || 600
+
+  return async function smartSend(groupId, uin, msg, content, image) {
+    const bot = botsMap.get(String(uin))
+    if (!bot) {
+      await warn('未找到账号的 Bot 实例', { uin })
+      return false
+    }
+
+    const hasPermission = checkGroupPermission(bot, groupId)
+
+    if (hasPermission) {
+      // Validate content length for group announcement API
+      const validation = validateContentLength(content, contentLimit)
+      if (!validation.valid) {
+        await error('公告内容超过群公告API长度限制，跳过', {
+          groupId, uin,
+          length: validation.length,
+          limit: validation.limit
+        })
+        if (!fallbackToNormal) return false
+        // Fall through to normal message
+      } else {
+        // Try group announcement API
+        const annSuccess = await sendGroupAnnouncement(
+          bot, groupId, content, image, groupAnnConfig
+        )
+        if (annSuccess) return true
+
+        // Group announcement failed, fallback or skip
+        await warn('群公告发送失败', { groupId, uin })
+        if (!fallbackToNormal) return false
+        // Fall through to normal message
+      }
+    } else {
+      // No permission
+      if (!fallbackToNormal) {
+        await warn('Bot在群中没有管理员权限且降级已关闭，跳过该群', { groupId, uin })
+        return false
+      }
+      await info('Bot在群中没有管理员权限，降级为普通消息', { groupId, uin })
+    }
+
+    // Fallback: send as normal text message
+    const result = await rawSendMsg(bot, groupId, uin, msg)
+    if (!result.success) {
+      await error('账号向群发送消息失败（降级模式）', { uin, groupId, error: result.error, errorCode: result.code })
+      return false
+    }
+    return true
   }
 }
 
@@ -86,20 +114,34 @@ export async function pushAnnouncement (e, isCronJob = false) {
     return
   }
 
+  // Load config for group announcement settings
+  let groupAnnConfig = { enabled: false }
+  try {
+    const config = await getConfig()
+    groupAnnConfig = config.groupAnnouncement || { enabled: false }
+  } catch (err) {
+    await warn('读取群公告配置失败，使用普通消息模式', { error: err.message })
+  }
+
   // 预加载所有 bots，创建映射以提高查找效率
   const bots = await getAllBots()
   const botsMap = new Map(bots.map(bot => [String(bot.uin), bot]))
-  const safeSend = createSafeSend(botsMap)
+
+  // Choose send strategy based on config
+  const useGroupNotice = groupAnnConfig.enabled === true
+  const safeSend = useGroupNotice
+    ? createSmartSend(botsMap, groupAnnConfig)
+    : createSafeSend(botsMap)
 
   const pushableGroups = await getAllPushableGroups()
-  
+
   if (!pushableGroups || Object.keys(pushableGroups).length === 0) {
     if (!isCronJob) e.reply('没有符合条件的群可以推送。', true)
     return
   }
 
   const totalGroups = Object.values(pushableGroups).reduce((sum, groups) => sum + groups.length, 0)
-  
+
   if (totalGroups === 0) {
     if (!isCronJob) e.reply('没有符合条件的群可以推送。', true)
     return
@@ -107,11 +149,12 @@ export async function pushAnnouncement (e, isCronJob = false) {
 
   const pushId = await data.initPushProgress(totalGroups)
   const accountCount = Object.keys(pushableGroups).length
-  
+
   if (!isCronJob) {
-    e.reply(`公告推送任务开始，共 ${accountCount} 个账号，${totalGroups} 个群。`, true)
+    const mode = useGroupNotice ? '（群公告模式）' : ''
+    e.reply(`公告推送任务开始${mode}，共 ${accountCount} 个账号，${totalGroups} 个群。`, true)
   }
-  await info('推送任务开始', { pushId, accountCount, totalGroups })
+  await info('推送任务开始', { pushId, accountCount, totalGroups, groupNoticeMode: useGroupNotice })
 
   let successCount = 0
   const failedGroups = []
@@ -119,6 +162,8 @@ export async function pushAnnouncement (e, isCronJob = false) {
   let sentCount = 0
 
   const messageToSend = `【公告通知】\n--------\n${notice.content}\n--------\n${notice.timestamp}`
+  const content = notice.content
+  const image = notice.image || null
 
   // 计算进度报告间隔
   const progressInterval = Math.max(10, Math.ceil(totalGroups / 5))
@@ -127,20 +172,29 @@ export async function pushAnnouncement (e, isCronJob = false) {
     const accountConfig = await getAccountConfig(uin)
     const bot = botsMap.get(uin)
     const nickname = bot?.nickname || bot?.info?.nickname || '未知'
-    
+
     accountStats[uin] = { success: 0, failed: 0, total: groups.length, nickname }
-    
+
     await info('开始推送账号', { uin, nickname, groupCount: groups.length })
-      
+
     for (const groupId of groups) {
-      if (await safeSend(groupId, uin, messageToSend)) {
+      let result
+      if (useGroupNotice) {
+        // Smart send: attempts group announcement API when possible
+        result = await safeSend(groupId, uin, messageToSend, content, image)
+      } else {
+        // Original behavior: plain text message only
+        result = await safeSend(groupId, uin, messageToSend)
+      }
+
+      if (result) {
         successCount++
         accountStats[uin].success++
       } else {
         accountStats[uin].failed++
         failedGroups.push(`${uin}:${groupId}`)
       }
-      
+
       sentCount = await data.updatePushProgress(pushId)
 
       // 进度报告
@@ -157,15 +211,15 @@ export async function pushAnnouncement (e, isCronJob = false) {
   }
 
   await data.finishPushProgress(pushId)
-  
+
   // 构建结果消息
   let resultMsg = `公告推送任务完成。\n总计: ${totalGroups} 个群\n成功: ${successCount}\n失败: ${totalGroups - successCount}`
-  
+
   resultMsg += '\n\n按账号统计:'
   for (const [uin, stats] of Object.entries(accountStats)) {
     resultMsg += `\n${stats.nickname}(${uin}): ${stats.success}/${stats.total}`
   }
-  
+
   if (failedGroups.length > 0) {
     const showLimit = 10
     const showList = failedGroups.slice(0, showLimit).join(', ')
@@ -174,12 +228,12 @@ export async function pushAnnouncement (e, isCronJob = false) {
       resultMsg += `\n其余 ${failedGroups.length - showLimit} 个群略。`
     }
   }
-  
+
   if (!isCronJob) e.reply(resultMsg, true)
-  await info('推送任务完成', { 
-    pushId, 
-    totalGroups, 
-    successCount, 
+  await info('推送任务完成', {
+    pushId,
+    totalGroups,
+    successCount,
     failedCount: totalGroups - successCount,
     failedGroups: failedGroups.length > 0 ? failedGroups : undefined
   })

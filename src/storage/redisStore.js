@@ -35,18 +35,19 @@ function genNoticeId() {
   return `${num}${letters}`
 }
 
-async function createNotice ({ content, creator }) {
+async function createNotice ({ content, creator, image }) {
   const currentNotice = await getCurrentNotice()
   if (currentNotice && currentNotice.id) {
     await redis.lPush(K.HISTORY, currentNotice.id)
     await redis.hSet(K.ANNOUNCEMENT(currentNotice.id), 'status', '已归档')
-    
+
     await redis.lTrim(K.HISTORY, 0, 49)
   }
 
   const newNotice = {
     content,
     creator,
+    image: image || '',
     timestamp: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }),
     status: '当前',
     push: '未推送',
@@ -62,10 +63,18 @@ async function createNotice ({ content, creator }) {
   return { id, ...newNotice }
 }
 
-async function editNotice ({ content }) {
+async function editNotice ({ content, image }) {
   const currentId = await redis.get(K.CURRENT)
   if (!currentId) return false
   await redis.hSet(K.ANNOUNCEMENT(currentId), 'content', content)
+
+  // Update image if explicitly provided
+  // image === undefined: keep existing image
+  // image === '' or any string value: set it
+  if (image !== undefined) {
+    await redis.hSet(K.ANNOUNCEMENT(currentId), 'image', image)
+  }
+
   return true
 }
 
@@ -82,13 +91,14 @@ async function getHistory (page = 1, size = 10) {
   const ids = await redis.lRange(K.HISTORY, (page - 1) * size, (page - 1) * size + size - 1)
   if (!ids?.length) return []
   
-  const results = await redis.multi(ids.map(id => ['hMGet', K.ANNOUNCEMENT(id), 'content', 'creator', 'timestamp', 'status'])).exec()
-  return results.map((res, i) => ({ 
-    id: ids[i], 
+  const results = await redis.multi(ids.map(id => ['hMGet', K.ANNOUNCEMENT(id), 'content', 'creator', 'timestamp', 'status', 'image'])).exec()
+  return results.map((res, i) => ({
+    id: ids[i],
     content: res.content || '',
     creator: res.creator || '',
     timestamp: res.timestamp || '',
-    status: res.status || ''
+    status: res.status || '',
+    image: res.image || ''
   }))
 }
 
